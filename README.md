@@ -131,12 +131,17 @@ distributor installed, the app only runs while hosts need it:
    refreshes it on every connection.
 
 When a request comes in and there is no live connection, the daemon POSTs
-`wake` to that URL, the distributor wakes the app, and the app starts the
-iroh endpoint for the request and stops again after a minute without
-requests. The daemon keeps trying to connect for up to 30 s after the push.
+an empty message to that URL, the distributor wakes the app, and the app
+starts the iroh endpoint for the request and stops again after a minute
+without requests. The daemon keeps trying to connect for up to 30 s after the
+push.
 The push carries no data, and the push server only learns that this host
 wants to talk to the phone. If the distributor is uninstalled, the app falls
 back to listening permanently.
+
+A phone whose push endpoint is a plain ntfy topic marks it with `#tap` (never
+sent to the server): tapping the notification opens the app, and the daemon
+waits up to 60 s instead.
 
 Pairing changed the wire format (`Paired` now carries the push endpoint), so
 the host and the app need to be updated together. The host only stores and

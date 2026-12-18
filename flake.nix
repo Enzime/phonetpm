@@ -47,6 +47,9 @@
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" "phonetpm" ];
         cargoTestFlags = [ "-p" "phonetpm" ];
+        # The check phase builds reqwest clients, which load the system CA
+        # certificates; the Linux build sandbox has none.
+        nativeCheckInputs = [ pkgs.cacert ];
         meta = {
           description = "phone as a biometric ssh-agent / age backend (host side)";
           license = pkgs.lib.licenses.mit;

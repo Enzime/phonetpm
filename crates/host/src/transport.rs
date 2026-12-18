@@ -1,6 +1,6 @@
 //! iroh transport to the phone: one bi-stream per request, lazily connected,
 //! connection reused and re-established once on failure. A phone that sleeps
-//! between requests is woken via its UnifiedPush endpoint before connecting.
+//! between requests is woken via its push endpoint before connecting.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +17,8 @@ use crate::proto::{self, Request, Response};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a phone woken by a push gets to come up.
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for a `#tap` endpoint, where the user has to tap the notification first.
+const TAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const WAKE_RETRY: Duration = Duration::from_secs(1);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on one request round trip, including the user's fingerprint prompt.
@@ -62,7 +64,7 @@ impl Phone {
         *self.last_request.lock().expect("not poisoned") = Instant::now();
     }
 
-    /// Enables waking the phone via UnifiedPush and keeping its endpoint (and
+    /// Enables waking the phone via push and keeping its endpoint (and
     /// the config file) up to date. Without this the phone must be listening.
     pub fn with_push(mut self, endpoint: Option<String>) -> Result<Self> {
         self.push = Some(Arc::new(Push::new(endpoint)?));
@@ -88,7 +90,7 @@ impl Phone {
                 if let Err(e) = &pushed {
                     warn!("wake push failed ({e:#}); trying to connect anyway");
                 }
-                let deadline = Instant::now() + WAKE_CONNECT_TIMEOUT;
+                let deadline = Instant::now() + wake_connect_timeout(&url);
                 loop {
                     let left = deadline.saturating_duration_since(Instant::now());
                     match self.connect_once(left).await {
@@ -150,7 +152,7 @@ impl Phone {
     }
 }
 
-/// The phone's UnifiedPush endpoint and the HTTP client to wake it.
+/// The phone's push endpoint and the HTTP client to wake it.
 struct Push {
     endpoint: std::sync::Mutex<Option<String>>,
     http: reqwest::Client,
@@ -178,9 +180,7 @@ impl Push {
         self.endpoint.lock().expect("not poisoned").clone()
     }
 
-    /// POSTs a wake message to the push endpoint. The body is a constant: the
-    /// phone only needs to know someone wants to connect. `TTL`/`Urgency` are
-    /// the Web Push headers UnifiedPush servers understand. Retried once.
+    /// POSTs an empty wake message to the push endpoint. Retried once.
     async fn wake(&self, url: &str) -> Result<()> {
         info!("waking phone via push");
         if let Err(e) = self.post_wake(url).await {
@@ -191,15 +191,25 @@ impl Push {
     }
 
     async fn post_wake(&self, url: &str) -> Result<()> {
+        // Empty body: Web Push servers refuse an unencrypted one. `TTL` and
+        // `Urgency` are for Web Push, `X-*` for ntfy. Explicit length: some
+        // proxies require it. Errors drop the URL, which is the topic secret.
         self.http
             .post(url)
             .header("TTL", "60")
             .header("Urgency", "high")
-            .body("wake")
+            .header("X-Title", "phonetpm")
+            .header("X-Message", "Tap to approve a phonetpm request")
+            .header("X-Click", "phonetpm://wake")
+            .header("X-Priority", "high")
+            .header("X-Tags", "key")
+            .header(reqwest::header::CONTENT_LENGTH, "0")
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("sending push")?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .context("push server")?;
         Ok(())
     }
@@ -233,6 +243,16 @@ impl Push {
         if let Err(e) = saved {
             warn!("saving push endpoint: {e:#}");
         }
+    }
+}
+
+/// Fragment marking an endpoint whose notification must be tapped (never sent).
+const TAP_FRAGMENT: &str = "tap";
+
+fn wake_connect_timeout(url: &str) -> Duration {
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.fragment() == Some(TAP_FRAGMENT) => TAP_CONNECT_TIMEOUT,
+        _ => WAKE_CONNECT_TIMEOUT,
     }
 }
 
@@ -300,6 +320,52 @@ mod tests {
             .downcast::<noq::crypto::rustls::HandshakeData>()
             .ok()?
             .negotiated_key_exchange_group
+    }
+
+    #[tokio::test]
+    async fn wake_posts_empty_body_with_ntfy_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/topic#{TAP_FRAGMENT}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.ends_with(b"\r\n\r\n") {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed early");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+            String::from_utf8(buf).unwrap().to_ascii_lowercase()
+        });
+        Push::new(None).unwrap().post_wake(&url).await.unwrap();
+        let req = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert!(req.starts_with("post /topic http/1.1\r\n"), "{req}");
+        assert!(req.contains("\r\ncontent-length: 0\r\n"), "{req}");
+        assert!(req.contains("\r\nx-click: phonetpm://wake\r\n"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn wake_error_omits_the_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/secret-topic", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 4096]).await;
+            sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let err = Push::new(None).unwrap().post_wake(&url).await.unwrap_err();
+        assert!(!format!("{err:#}").contains("secret-topic"), "{err:#}");
+    }
+
+    #[test]
+    fn tap_fragment_gets_the_longer_wait() {
+        assert_eq!(wake_connect_timeout("https://ntfy.example.org/t#tap"), TAP_CONNECT_TIMEOUT);
+        assert_eq!(wake_connect_timeout("https://ntfy.example.org/t"), WAKE_CONNECT_TIMEOUT);
     }
 
     #[test]

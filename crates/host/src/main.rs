@@ -128,7 +128,7 @@ async fn pair(phone_id: EndpointId, name: Option<String>) -> Result<()> {
         Response::Paired { push_endpoint } => {
             println!("paired.");
             if let Some(url) = push_endpoint.and_then(transport::checked_push_url) {
-                println!("the phone sleeps between requests and is woken via UnifiedPush.");
+                println!("the phone sleeps between requests and is woken via push.");
                 cfg.push_endpoint = Some(url);
                 config::save_config(&cfg)?;
             }
