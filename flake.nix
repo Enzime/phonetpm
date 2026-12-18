@@ -35,7 +35,7 @@
         extensions = [ "rust-src" "rust-analyzer" ];
         targets = [ "aarch64-linux-android" "x86_64-linux-android" ];
       };
-      hostSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      hostSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       # Host binaries (`phonetpm`, `age-plugin-phone`); the Android app is built in the devShell.
       phonetpm = pkgs: pkgs.rustPlatform.buildRustPackage {
         pname = "phonetpm";
