@@ -57,8 +57,13 @@ jobs:
         with:
           installer-version: 2.36.1
 
-      - name: Build Android native library + bindings
-        run: nix develop -c scripts/build-android-lib.sh
+      # One `nix build`, so the two ABIs' dependencies and libraries and
+      # uniffi-bindgen build at the same time.
+      - name: Rust libraries + Kotlin bindings
+        run: nix build -L --no-link .#android-jnilibs .#android-bindings
+
+      - name: Copy native libraries + bindings
+        run: scripts/build-android-lib.sh --nix
 
       - name: Build unsigned APK
         run: nix develop -c gradle -p android --no-daemon assembleRelease
