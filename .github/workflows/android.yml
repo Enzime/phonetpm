@@ -1,0 +1,64 @@
+name: android
+
+# Builds the Android app (unsigned) like the release workflow's build job,
+# for pushes and pull requests that touch it. Nothing is signed or
+# published, and the job gets no secrets.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/android.yml"
+      - "android/**"
+      - "crates/mobile/**"
+      - "crates/proto/**"
+      - "crates/uniffi-bindgen/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.nix"
+      - "flake.lock"
+      - "scripts/build-android-lib.sh"
+  pull_request:
+    paths:
+      - ".github/workflows/android.yml"
+      - "android/**"
+      - "crates/mobile/**"
+      - "crates/proto/**"
+      - "crates/uniffi-bindgen/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.nix"
+      - "flake.lock"
+      - "scripts/build-android-lib.sh"
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The nix-provided Android SDK/NDK + Rust toolchain do not fit next to the
+      # preinstalled toolchains on the hosted image.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/.ghcup /usr/share/swift /usr/local/julia* \
+            /usr/lib/jvm /usr/local/graalvm /usr/lib/google-cloud-sdk /usr/local/share/chromium
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo apt-get clean
+          df -h /
+
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+        with:
+          installer-version: 2.36.1
+
+      - name: Build Android native library + bindings
+        run: nix develop -c scripts/build-android-lib.sh
+
+      - name: Build unsigned APK
+        run: nix develop -c gradle -p android --no-daemon assembleRelease
