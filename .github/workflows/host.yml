@@ -1,6 +1,6 @@
 name: host
 
-# Builds the host flake package, which also runs the host tests, on each
+# Runs the host tests and builds the host flake package on each
 # platform the flake supports. The release workflow only does this for
 # x86_64 Linux and only on tags. Nothing is published, and the job gets no
 # secrets.
@@ -52,6 +52,21 @@ jobs:
         with:
           installer-version: 2.36.1
 
-      # buildRustPackage runs `cargo test -p phonetpm` in its check phase.
+      # The month in the key starts the store afresh once a month, so it
+      # does not grow without a GC.
+      - id: month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      # The Nix store, with crane's compiled dependencies (release and dev
+      # profiles). Keyed on the manifests and lockfiles only, so a source
+      # change restores the dependencies and rebuilds just the host crates.
+      # No GC limit, so nothing in the store is dropped before it is saved.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-host-${{ matrix.system }}-${{ steps.month.outputs.month }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-prefixes-first-match: nix-host-${{ matrix.system }}-${{ steps.month.outputs.month }}-
+
+      # One `nix build`, so the tests (`cargo test -p phonetpm`, dev profile)
+      # and the release build run at the same time.
       - name: Build and test
-        run: nix build -L .#packages.${{ matrix.system }}.default
+        run: nix build -L --no-link .#checks.${{ matrix.system }}.host-tests .#packages.${{ matrix.system }}.default
