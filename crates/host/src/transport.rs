@@ -302,6 +302,13 @@ mod tests {
             .negotiated_key_exchange_group
     }
 
+    #[test]
+    fn push_url_must_be_https() {
+        assert!(checked_push_url("https://ntfy.example.org/abc".into()).is_some());
+        assert!(checked_push_url("http://ntfy.example.org/abc".into()).is_none());
+        assert!(checked_push_url("phonetpm://wake".into()).is_none());
+    }
+
     #[tokio::test]
     async fn link_negotiates_x25519mlkem768() {
         let (server, client) = (local_endpoint().await, local_endpoint().await);
