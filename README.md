@@ -24,6 +24,7 @@ age ──age-plugin-phone─┘   (control.sock)                 BiometricPromp
 | `crates/proto` | wire protocol (postcard frames over one QUIC bi-stream per request) |
 | `crates/host` | `phonetpm` (daemon, pair, keys, identity) and `age-plugin-phone` |
 | `crates/mobile` | Rust core of the app: iroh endpoint + UniFFI surface (`libphonetpm_mobile.so`) |
+| `crates/uniffi-bindgen` | the UniFFI binding generator used by the build scripts |
 | `android/` | Kotlin/Compose app: Keystore, BiometricPrompt, foreground service, UnifiedPush wake-up, pairing UI |
 | `scripts/build-android-lib.sh` | cargo-ndk build + Kotlin binding generation |
 

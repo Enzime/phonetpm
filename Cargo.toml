@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/host", "crates/mobile"]
+members = ["crates/proto", "crates/host", "crates/mobile", "crates/uniffi-bindgen"]
 
 [workspace.package]
 version = "0.1.0"

@@ -8,10 +8,6 @@ license.workspace = true
 crate-type = ["cdylib", "staticlib", "lib"]
 name = "phonetpm_mobile"
 
-[[bin]]
-name = "uniffi-bindgen"
-path = "uniffi-bindgen.rs"
-
 [dependencies]
 phonetpm-proto.workspace = true
 iroh.workspace = true
@@ -20,7 +16,7 @@ rustls.workspace = true
 tokio.workspace = true
 parking_lot = "0.12"
 tracing = { version = "0.1", features = ["log"] }
-uniffi = { version = "0.32", features = ["cli"] }
+uniffi = "0.32"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

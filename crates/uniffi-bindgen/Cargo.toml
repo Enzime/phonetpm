@@ -1,0 +1,15 @@
+# The uniffi-bindgen CLI, in its own package so that building it does not
+# build phonetpm-mobile, and the mobile library does not depend on the CLI.
+[package]
+name = "uniffi-bindgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "main.rs"
+
+[dependencies]
+uniffi = { version = "0.32", features = ["cli"] }

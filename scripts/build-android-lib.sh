@@ -19,7 +19,7 @@ cargo ndk -o "$JNI_DIR" $(for a in $ABIS; do printf -- '-t %s ' "$a"; done) \
 # iroh ships extra crate-types; only our cdylib is needed at runtime
 find "$JNI_DIR" -name 'libiroh*.so' -delete
 
-cargo run -p phonetpm-mobile --bin uniffi-bindgen -- generate \
+cargo run -p uniffi-bindgen -- generate \
     --library target/debug/libphonetpm_mobile.so \
     --language kotlin \
     --out-dir "$KT_DIR"
