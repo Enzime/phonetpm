@@ -259,7 +259,10 @@ happens; reinstalling keeps keys and paired hosts. A paid developer account
 makes builds last a year.
 
 CI (`.github/workflows/ios.yml`) builds the app unsigned when it or the Rust
-core changes.
+core changes. It runs `scripts/build-ios-lib.sh --nix`, which takes the
+libraries and bindings from the flake's crane packages (release, arm64
+simulator only) instead of cargo; these use Xcode from outside the store, so
+they need `sandbox = relaxed` (or off) in `nix.conf`.
 
 ### Wake-up via ntfy
 

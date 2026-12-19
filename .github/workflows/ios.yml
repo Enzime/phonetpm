@@ -42,20 +42,40 @@ jobs:
         with:
           persist-credentials: false
 
+      # The iOS packages read Xcode from /Applications (__noChroot).
       - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
         with:
           installer-version: 2.36.1
+          extra-conf: sandbox = relaxed
 
-      - name: Build Rust library + Swift bindings
-        env:
-          PROFILE: debug
-          SIM_TARGETS: aarch64-apple-ios-sim # arm64 runner; matches ARCHS below
-        run: nix develop -c scripts/build-ios-lib.sh
+      # The month in the key starts the store afresh once a month, so it
+      # does not grow without a GC.
+      - id: month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      # The Nix store: the rust-overlay toolchain (not in a binary cache) and
+      # crane's compiled dependencies. Keyed on the manifests and lockfiles
+      # only, so a source change restores the dependencies and rebuilds just
+      # phonetpm-mobile. No GC limit: on macOS the action then keeps the store
+      # as is.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-ios-${{ runner.os }}-${{ steps.month.outputs.month }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-prefixes-first-match: nix-ios-${{ runner.os }}-${{ steps.month.outputs.month }}-
+
+      # One `nix build`, so the device and simulator dependencies and
+      # libraries and uniffi-bindgen build at the same time.
+      - name: Rust libraries + Swift bindings
+        run: nix build -L --no-link .#ios-lib-device .#ios-lib-sim .#ios-bindings
+
+      - name: Swift bindings + XCFramework
+        run: scripts/build-ios-lib.sh --nix
 
       - name: Generate Xcode project
-        run: nix develop -c sh -c 'cd ios && xcodegen'
+        run: nix shell --inputs-from . nixpkgs#xcodegen -c sh -c 'cd ios && xcodegen'
 
-      # Outside `nix develop`, so xcodebuild uses the runner's Xcode as is.
+      # Outside Nix, so xcodebuild uses the runner's Xcode as is. The
+      # simulator library is arm64 only.
       - name: Build app (unsigned)
         run: |
           xcodebuild -version

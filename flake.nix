@@ -211,11 +211,83 @@
           # android/app/src/main/java/uniffi, from the arm64 build.
           android-bindings = arm64.so.kotlin;
         };
+
+      # iOS static libraries built with crane: each target's dependencies are a
+      # derivation of their own, so they are only rebuilt when Cargo.lock or
+      # the toolchain changes. Impure: C code and links for iOS need Xcode's
+      # clang and SDKs from /Applications, so these need the build sandbox off
+      # or relaxed (__noChroot).
+      iosPackages =
+        let
+          inherit (mobileCrane darwinPkgs [ "aarch64-apple-ios" "aarch64-apple-ios-sim" ])
+            craneLib src cargoVendorDir version uniffi-bindgen;
+          lib = darwinPkgs.lib;
+          iosLib = target:
+            let
+              v = lib.replaceStrings [ "-" ] [ "_" ] target;
+              args = {
+                inherit src cargoVendorDir version;
+                pname = "phonetpm-mobile-${target}";
+                strictDeps = true;
+                cargoExtraArgs = "--locked -p phonetpm-mobile --lib";
+                CARGO_BUILD_TARGET = target;
+                doCheck = false;
+                # Skip crane's extra `cargo check` pass over the dependencies.
+                cargoCheckCommand = "true";
+                __noChroot = true;
+                preBuild = ''
+                  # nixpkgs' macOS SDK and wrapped clang cannot build for iOS.
+                  unset SDKROOT DEVELOPER_DIR
+                  # Xcode's tools expect a writable home.
+                  export HOME=$TMPDIR
+                  # cc-rs runs `xcrun` from PATH; shadow the xcbuild one that
+                  # nixpkgs' SDK provides, which knows no iOS SDKs.
+                  mkdir -p $TMPDIR/xcode-bin
+                  ln -sf /usr/bin/xcrun $TMPDIR/xcode-bin/xcrun
+                  export PATH=$TMPDIR/xcode-bin:$PATH
+                  export IPHONEOS_DEPLOYMENT_TARGET=16.0
+                  export CC_${v}=$(/usr/bin/xcrun -f clang)
+                  export AR_${v}=$(/usr/bin/xcrun -f ar)
+                  export CARGO_TARGET_${lib.toUpper v}_LINKER=$CC_${v}
+                '';
+              };
+              deps = craneLib.buildDepsOnly args;
+            in
+            {
+              inherit deps;
+              a = craneLib.buildPackage (args // {
+                cargoArtifacts = deps;
+                installPhaseCommand = ''
+                  install -Dm644 target/${target}/release/libphonetpm_mobile.a -t $out/lib
+                '';
+              });
+            };
+          device = iosLib "aarch64-apple-ios";
+          sim = iosLib "aarch64-apple-ios-sim";
+        in
+        {
+          inherit uniffi-bindgen;
+          ios-deps-device = device.deps;
+          ios-lib-device = device.a;
+          ios-deps-sim = sim.deps;
+          ios-lib-sim = sim.a;
+          # Swift bindings, header and module map, from the metadata in the
+          # device library. uniffi-bindgen runs `cargo metadata` in the
+          # workspace; --metadata-no-deps keeps that offline.
+          ios-bindings = darwinPkgs.runCommand "phonetpm-ios-bindings-${version}" {
+            nativeBuildInputs = [ uniffi-bindgen craneLib.cargo ];
+          } ''
+            export HOME=$TMPDIR
+            cd ${src}
+            uniffi-bindgen generate --metadata-no-deps --no-format --language swift \
+              --out-dir $out ${device.a}/lib/libphonetpm_mobile.a
+          '';
+        };
     in
     {
       packages = nixpkgs.lib.recursiveUpdate
         (nixpkgs.lib.mapAttrs (_: h: { default = h.package; }) hostFor)
-        { x86_64-linux = androidPackages; };
+        { x86_64-linux = androidPackages; aarch64-darwin = iosPackages; };
 
       checks = nixpkgs.lib.mapAttrs (_: h: { host-tests = h.tests; }) hostFor;
 
