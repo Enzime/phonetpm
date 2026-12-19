@@ -1,0 +1,31 @@
+# `xcodegen` writes phonetpm.xcodeproj; run scripts/build-ios-lib.sh first.
+name: phonetpm
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  phonetpm:
+    type: application
+    platform: iOS
+    sources:
+      - path: phonetpm
+      - path: Generated/phonetpm_mobile.swift
+    dependencies:
+      - framework: PhonetpmCore.xcframework
+        embed: false
+      # system frameworks the Rust staticlib links against
+      - sdk: SystemConfiguration.framework
+      - sdk: Security.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Foundation.framework
+      - sdk: Network.framework
+    settings:
+      base:
+        # App ids are unique across all Apple teams: change this to your own.
+        PRODUCT_BUNDLE_IDENTIFIER: dev.phonetpm.app
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: phonetpm/Info.plist
+        GENERATE_INFOPLIST_FILE: NO

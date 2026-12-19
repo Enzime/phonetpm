@@ -1,0 +1,65 @@
+name: ios
+
+# Compile check only: builds the iOS app unsigned, for a device and for the
+# simulator. Nothing is signed or published, and the job gets no secrets.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/ios.yml"
+      - "crates/mobile/**"
+      - "crates/proto/**"
+      - "crates/uniffi-bindgen/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.nix"
+      - "flake.lock"
+      - "ios/**"
+      - "scripts/build-ios-lib.sh"
+  pull_request:
+    paths:
+      - ".github/workflows/ios.yml"
+      - "crates/mobile/**"
+      - "crates/proto/**"
+      - "crates/uniffi-bindgen/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.nix"
+      - "flake.lock"
+      - "ios/**"
+      - "scripts/build-ios-lib.sh"
+
+permissions: {}
+
+jobs:
+  build:
+    # arm64, with Xcode preinstalled.
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+        with:
+          installer-version: 2.36.1
+
+      - name: Build Rust library + Swift bindings
+        env:
+          PROFILE: debug
+          SIM_TARGETS: aarch64-apple-ios-sim # arm64 runner; matches ARCHS below
+        run: nix develop -c scripts/build-ios-lib.sh
+
+      - name: Generate Xcode project
+        run: nix develop -c sh -c 'cd ios && xcodegen'
+
+      # Outside `nix develop`, so xcodebuild uses the runner's Xcode as is.
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild -version
+          for sdk in iphoneos iphonesimulator; do
+            xcodebuild -project ios/phonetpm.xcodeproj -target phonetpm \
+              -sdk "$sdk" -configuration Debug ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+          done
