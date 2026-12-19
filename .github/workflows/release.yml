@@ -35,7 +35,9 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+        with:
+          installer-version: 2.36.1
 
       - name: Build host binaries
         run: nix develop -c cargo build -p phonetpm --release
