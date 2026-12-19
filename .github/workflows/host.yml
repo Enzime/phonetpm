@@ -1,0 +1,57 @@
+name: host
+
+# Builds the host flake package, which also runs the host tests, on each
+# platform the flake supports. The release workflow only does this for
+# x86_64 Linux and only on tags. Nothing is published, and the job gets no
+# secrets.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/host.yml"
+      - "crates/host/**"
+      - "crates/proto/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.nix"
+      - "flake.lock"
+  pull_request:
+    paths:
+      - ".github/workflows/host.yml"
+      - "crates/host/**"
+      - "crates/proto/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "flake.nix"
+      - "flake.lock"
+
+permissions: {}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - system: aarch64-darwin
+            runner: macos-26
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+        with:
+          installer-version: 2.36.1
+
+      # buildRustPackage runs `cargo test -p phonetpm` in its check phase.
+      - name: Build and test
+        run: nix build -L .#packages.${{ matrix.system }}.default
