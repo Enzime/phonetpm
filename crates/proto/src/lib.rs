@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 /// ALPN for the phone<->host QUIC connection.
 pub const ALPN: &[u8] = b"phonetpm/1";
 
+/// Application close code for a peer the phone does not accept: not paired, and
+/// no pairing window open.
+pub const CLOSE_NOT_ACCEPTED: u32 = 1;
+
 /// Upper bound on a single framed message (SSH sign payloads are small; age
 /// ECDH is a single point, a post-quantum age stanza about 1.6 KiB).
 pub const MAX_FRAME: usize = 64 * 1024;

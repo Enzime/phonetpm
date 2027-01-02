@@ -180,7 +180,7 @@ enum Outcome: String, Codable {
         switch self {
         case .approved: return "Approved"
         case .denied: return "Denied"
-        case .timedOut: return "Timed out"
+        case .timedOut: return "Expired"
         case .failed: return "Failed"
         }
     }
@@ -197,7 +197,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let keyLabel: String
     let description: String?
     let outcome: Outcome
-    /// Why Face ID / Touch ID or the key failed, if it did.
+    /// Why the request failed, if there is more to say than `outcome`.
     let reason: String?
 }
 

@@ -2,18 +2,18 @@
 //! the phone's `Ssh` keys.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use p256::ecdsa::Signature;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::DecodePublicKey;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::proto::{self, KeyInfo, KeyKind, Request, Response};
+use crate::control::while_connected;
+use crate::keylist::{ssh_keys, SshKey};
+use crate::proto::{self, Request, Response};
 use crate::transport::{response_kind, Phone};
 
 pub const KEY_TYPE: &str = "ecdsa-sha2-nistp256";
@@ -26,7 +26,6 @@ const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
 const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 
 const MAX_MESSAGE: usize = 256 * 1024;
-const CACHE_TTL: Duration = Duration::from_secs(60);
 
 fn put_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&(s.len() as u32).to_be_bytes());
@@ -124,67 +123,40 @@ fn describe(data: &[u8]) -> Option<String> {
     Some(proto::sanitize_text(&text, proto::MAX_DESCRIPTION_CHARS))
 }
 
-fn identities_answer(keys: &[(Vec<u8>, String)]) -> Vec<u8> {
+fn identities_answer(keys: &[SshKey]) -> Vec<u8> {
     let mut out = vec![SSH_AGENT_IDENTITIES_ANSWER];
     out.extend_from_slice(&(keys.len() as u32).to_be_bytes());
-    for (blob, comment) in keys {
-        put_string(&mut out, blob);
-        put_string(&mut out, comment.as_bytes());
+    for key in keys {
+        put_string(&mut out, &key.blob);
+        put_string(&mut out, key.label.as_bytes());
     }
     out
 }
 
-struct CachedKey {
-    id: String,
-    blob: Vec<u8>,
-    label: String,
-}
-
-fn cache_entries(keys: Vec<KeyInfo>) -> Vec<CachedKey> {
-    keys.into_iter()
-        .filter(|k| k.kind == KeyKind::Ssh)
-        .filter_map(|k| match spki_to_point(&k.public_key) {
-            Ok(point) => Some(CachedKey { id: k.id, blob: key_blob(&point), label: k.label }),
-            Err(e) => {
-                warn!(key = %k.id, "skipping key with unparsable public key: {e}");
-                None
-            }
-        })
-        .collect()
-}
-
 pub struct Agent {
     phone: Arc<Phone>,
-    cache: Mutex<Option<(Instant, Arc<Vec<CachedKey>>)>>,
 }
 
 impl Agent {
     pub fn new(phone: Arc<Phone>) -> Self {
-        Self { phone, cache: Mutex::new(None) }
+        Self { phone }
     }
 
-    /// Cached `Ssh` keys, refreshed from the phone after [`CACHE_TTL`] or when
-    /// `force` is set. Failures are not cached.
-    async fn keys(&self, force: bool) -> Result<Arc<Vec<CachedKey>>> {
-        let mut cache = self.cache.lock().await;
-        if !force {
-            if let Some((at, keys)) = cache.as_ref() {
-                if at.elapsed() < CACHE_TTL {
-                    return Ok(keys.clone());
-                }
-            }
+    /// The `Ssh` keys. Wakes the phone only if it never listed any, or if
+    /// `ask` is set.
+    async fn keys(&self, ask: bool) -> Result<Arc<Vec<SshKey>>> {
+        if let (false, Some(keys)) = (ask, self.phone.keys().get()) {
+            return Ok(keys);
         }
-        let keys = match self.phone.request(&Request::ListKeys).await? {
-            Response::Keys(keys) => Arc::new(cache_entries(keys)),
+        match self.phone.request(&Request::ListKeys).await? {
+            Response::Keys(keys) => Ok(Arc::new(ssh_keys(&keys))),
             Response::Denied => bail!("phone denied key listing (host not paired?)"),
             other => bail!("unexpected response to ListKeys: {}", response_kind(&other)),
-        };
-        *cache = Some((Instant::now(), keys.clone()));
-        Ok(keys)
+        }
     }
 
     async fn find_key(&self, blob: &[u8]) -> Result<Option<(String, String)>> {
-        let hit = |keys: &[CachedKey]| {
+        let hit = |keys: &[SshKey]| {
             keys.iter().find(|k| k.blob == blob).map(|k| (k.id.clone(), k.label.clone()))
         };
         if let Some(found) = hit(&self.keys(false).await?) {
@@ -204,9 +176,7 @@ impl Agent {
                         return Ok(identities_answer(&[]));
                     }
                 };
-                let list: Vec<_> =
-                    keys.iter().map(|k| (k.blob.clone(), k.label.clone())).collect();
-                Ok(identities_answer(&list))
+                Ok(identities_answer(&keys))
             }
             SSH_AGENTC_SIGN_REQUEST => {
                 let (blob, data) =
@@ -229,10 +199,12 @@ impl Agent {
         }
     }
 
-    async fn handle_client(&self, mut stream: UnixStream) -> Result<()> {
+    async fn handle_client(&self, stream: UnixStream) -> Result<()> {
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
         loop {
             let mut len = [0u8; 4];
-            match stream.read_exact(&mut len).await {
+            match read.read_exact(&mut len).await {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e.into()),
@@ -242,16 +214,17 @@ impl Agent {
                 bail!("agent message length {len} out of range");
             }
             let mut msg = vec![0u8; len];
-            stream.read_exact(&mut msg).await?;
-            let reply = match self.handle_message(&msg).await {
-                Ok(reply) => reply,
-                Err(e) => {
+            read.read_exact(&mut msg).await?;
+            let reply = match while_connected(&mut read, self.handle_message(&msg)).await {
+                Some(Ok(reply)) => reply,
+                Some(Err(e)) => {
                     warn!("agent request failed: {e:#}");
                     vec![SSH_AGENT_FAILURE]
                 }
+                None => return Ok(()),
             };
-            stream.write_all(&(reply.len() as u32).to_be_bytes()).await?;
-            stream.write_all(&reply).await.context("writing agent reply")?;
+            write.write_all(&(reply.len() as u32).to_be_bytes()).await?;
+            write.write_all(&reply).await.context("writing agent reply")?;
         }
     }
 }
@@ -412,5 +385,65 @@ mod tests {
         assert_eq!(parse_sign_request(&payload), Some((&b"blob"[..], &b"data"[..])));
         assert_eq!(parse_sign_request(&payload[..payload.len() - 1]), None);
         assert_eq!(parse_sign_request(&payload[..5]), None);
+    }
+
+    /// Needs sockets, which the macOS build sandbox forbids.
+    mod with_phone {
+        use super::*;
+        use crate::proto::{KeyInfo, KeyKind};
+        use crate::testphone::TestPhone;
+
+        fn key(id: &str, label: &str) -> KeyInfo {
+            let public = p256::SecretKey::random(&mut rand::rngs::OsRng).public_key();
+            let public_key = public.to_public_key_der().unwrap().into_vec();
+            KeyInfo { id: id.into(), label: label.into(), kind: KeyKind::Ssh, public_key }
+        }
+
+        async fn send_sign_request(client: &mut UnixStream, key: &KeyInfo) {
+            let mut msg = vec![SSH_AGENTC_SIGN_REQUEST];
+            put_string(&mut msg, &key_blob(&spki_to_point(&key.public_key).unwrap()));
+            put_string(&mut msg, b"data");
+            msg.extend_from_slice(&0u32.to_be_bytes());
+            let mut framed = Vec::new();
+            put_string(&mut framed, &msg);
+            client.write_all(&framed).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn interrupted_ssh_takes_its_request_back() {
+            let (mut user, phone) = TestPhone::start().await;
+            let agent = Arc::new(Agent::new(Arc::new(phone)));
+            let (mut client, server) = UnixStream::pair().unwrap();
+            tokio::spawn({
+                let agent = agent.clone();
+                async move { agent.handle_client(server).await }
+            });
+            let key = key("k", "test");
+            user.keys.lock().unwrap().push(key.clone());
+            send_sign_request(&mut client, &key).await;
+            let mut asked = user.next().await;
+            assert!(matches!(asked.request, Request::Sign { .. }));
+            drop(client);
+            asked.given_up().await;
+        }
+
+        #[tokio::test]
+        async fn key_deleted_on_the_phone_is_not_offered_again() {
+            let (mut user, phone) = TestPhone::start().await;
+            let agent = Agent::new(Arc::new(phone));
+            let (kept, deleted) = (key("kept", ""), key("deleted", ""));
+            user.keys.lock().unwrap().extend([kept.clone(), deleted.clone()]);
+            assert_eq!(*agent.keys(false).await.unwrap(), ssh_keys(&[kept.clone(), deleted.clone()]));
+
+            let blob = key_blob(&spki_to_point(&deleted.public_key).unwrap());
+            let mut msg = vec![SSH_AGENTC_SIGN_REQUEST];
+            put_string(&mut msg, &blob);
+            put_string(&mut msg, b"data");
+            msg.extend_from_slice(&0u32.to_be_bytes());
+            let answer = async { user.next().await.answer(&Response::UnknownKey).await };
+            let (signed, ()) = tokio::join!(agent.handle_message(&msg), answer);
+            signed.unwrap_err();
+            assert_eq!(*agent.keys(false).await.unwrap(), ssh_keys(&[kept]));
+        }
     }
 }

@@ -4,6 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::os::unix::process::parent_id;
+use std::time::Duration;
 
 use age_core::format::{FileKey, Stanza};
 use age_core::secrecy::ExposeSecret;
@@ -29,7 +31,10 @@ struct Opts {
 fn main() -> io::Result<()> {
     let opts = Opts::parse();
     match opts.age_plugin {
-        Some(sm) => run_state_machine(&sm, Handler),
+        Some(sm) => {
+            exit_with_parent();
+            run_state_machine(&sm, Handler)
+        }
         None => {
             eprintln!(
                 "age-plugin-phone is started by age/rage; it is not meant to be run directly.\n\
@@ -43,6 +48,18 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     }
+}
+
+/// Ends the plugin once age is gone, so that the daemon takes the request back.
+/// Ctrl-C reaches both, but a signal sent to age alone does not.
+fn exit_with_parent() {
+    let parent = parent_id();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if parent_id() != parent {
+            std::process::exit(1);
+        }
+    });
 }
 
 struct Handler;

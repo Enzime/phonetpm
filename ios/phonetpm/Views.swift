@@ -6,99 +6,296 @@ import UIKit
 
 struct ContentView: View {
     let app: AppModel
-
-    var body: some View {
-        TabView {
-            HomeView(app: app, node: app.node, push: app.push)
-                .tabItem { Label("Home", systemImage: "house") }
-            KeysView(app: app, keys: app.keys)
-                .tabItem { Label("Keys", systemImage: "key") }
-            HostsView(app: app, hosts: app.hosts, window: app.window)
-                .tabItem { Label("Hosts", systemImage: "desktopcomputer") }
-            HistoryView(history: app.history)
-                .tabItem { Label("History", systemImage: "clock") }
-        }
-    }
-}
-
-// MARK: - Approval window
-
-/// Shows the approval screen in a window of its own above the app's, while
-/// requests are queued or the last one's failure is unread. A sheet or
-/// full-screen cover would not appear while another sheet (say, New key) is
-/// up, and the request would time out unseen. Main thread only.
-final class ApprovalWindow: ObservableObject {
-    private let app: AppModel
-    private var window: UIWindow?
-    private var queued: AnyCancellable?
-    /// Hides the request while the app is in the app switcher or leaving.
-    @Published private(set) var covered = false
-
-    init(app: AppModel) {
-        self.app = app
-        queued = app.broker.$queue.combineLatest(app.broker.$notice)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] queue, notice in self?.show(!queue.isEmpty || notice != nil) }
-    }
-
-    /// Called when the app becomes active: a request may have come in
-    /// before there was a scene to show it in.
-    func refresh() {
-        show(!app.broker.queue.isEmpty || app.broker.notice != nil)
-    }
-
-    func setPhase(_ phase: ScenePhase) {
-        // Inactive is also what a Face ID prompt over the app causes; the
-        // request stays visible behind the app's own prompts.
-        covered = phase == .background || (phase == .inactive && !app.authenticating.busy)
-    }
-
-    private func show(_ visible: Bool) {
-        if visible, window == nil {
-            guard let scene = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .first(where: { $0.activationState != .unattached })
-            else { return }
-            let w = UIWindow(windowScene: scene)
-            w.windowLevel = .alert + 1
-            w.rootViewController = UIHostingController(rootView: ApprovalHost(app: app, approvals: self, broker: app.broker))
-            w.makeKeyAndVisible()
-            window = w
-        } else if !visible, let w = window {
-            w.isHidden = true
-            // Hand the keyboard back to the app's own window.
-            w.windowScene?.windows.first { $0 !== w && !$0.isHidden }?.makeKey()
-            window = nil
-        }
-    }
-}
-
-/// Why the last request failed, then the queue head, or a blank cover while
-/// the app is in the background.
-private struct ApprovalHost: View {
-    let app: AppModel
-    @ObservedObject var approvals: ApprovalWindow
+    @ObservedObject var approvals: Approvals
     @ObservedObject var broker: RequestBroker
 
     var body: some View {
-        ZStack {
-            Color(.systemBackground).ignoresSafeArea()
-            if approvals.covered {
-                Image(systemName: "lock.shield").font(.largeTitle).foregroundStyle(.secondary)
-            } else if let notice = broker.notice {
-                VStack(spacing: 16) {
-                    Text("Not approved").font(.title2)
-                    Text(notice)
-                    Button("OK") { broker.notice = nil }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                }
-                .padding(24)
-                .multilineTextAlignment(.center)
-            } else if let head = broker.queue.first {
-                // A new head gets a fresh view (and a fresh `working` flag).
-                ApprovalView(app: app, pending: head).id(head.id)
+        TabView(selection: $approvals.tab) {
+            HomeView(app: app, node: app.node, push: app.push)
+                .tabItem { Label("Home", systemImage: "house") }
+                .tag(Approvals.Tab.home)
+            KeysView(app: app, keys: app.keys)
+                .tabItem { Label("Keys", systemImage: "key") }
+                .tag(Approvals.Tab.keys)
+            HostsView(app: app, hosts: app.hosts, window: app.window)
+                .tabItem { Label("Hosts", systemImage: "desktopcomputer") }
+                .tag(Approvals.Tab.hosts)
+            RequestsView(app: app, inWindow: false)
+                .tabItem { Label("Requests", systemImage: "checkmark.shield") }
+                .badge(broker.queue.count)
+                .tag(Approvals.Tab.requests)
+        }
+    }
+}
+
+// MARK: - Requests
+
+/// Decides which request is on the approval screen. That screen belongs to the
+/// Requests tab. While a sheet or an alert covers the tabs, it gets a window of
+/// its own above them instead: the request would expire unseen otherwise, and
+/// what the user was typing stays as it is below. Main thread only.
+final class Approvals: ObservableObject {
+    enum Tab {
+        case home, keys, hosts, requests
+    }
+
+    @Published var tab = Tab.home
+    /// The request on screen. One that ends without the user's answer stays
+    /// there to say so.
+    @Published private(set) var current: PendingRequest?
+    /// Hides the requests while the app is in the app switcher or leaving.
+    @Published private(set) var covered = false
+    /// The approval screen's own window, if it has one.
+    @Published private var window: UIWindow?
+
+    private let app: AppModel
+    private var queued: AnyCancellable?
+    private var phase = ScenePhase.active
+    private var waiting: [PendingRequest] = []
+    /// Requests that do not open by themselves any more.
+    private var seen = Set<UInt64>()
+    /// Still needed while its screen slides away.
+    private var last: PendingRequest?
+
+    init(app: AppModel) {
+        self.app = app
+        queued = app.broker.$queue
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.update($0) }
+    }
+
+    private func update(_ queue: [PendingRequest]) {
+        waiting = queue
+        if let current, current.over == nil, !queue.contains(where: { $0 === current }) {
+            // The user has answered it.
+            close()
+        }
+        if current == nil || current?.over != nil, let next = queue.first(where: { !seen.contains($0.id) }) {
+            show(next)
+        }
+        seen.formIntersection(queue.map(\.id))
+    }
+
+    private func show(_ p: PendingRequest) {
+        seen.insert(p.id)
+        current = p
+        guard window == nil else { return }
+        if sheetIsUp { openWindow() } else { tab = .requests }
+    }
+
+    private func close() {
+        last = current
+        current = nil
+        guard let w = window else { return }
+        w.isHidden = true
+        window = nil
+        // Hand the keyboard back to the app's own window.
+        mainWindow?.makeKey()
+    }
+
+    /// The approval screen as the page on top of the list. Going back only
+    /// closes it: the request keeps waiting, and no other one opens in its place.
+    func path(inWindow: Bool) -> Binding<[UInt64]> {
+        Binding {
+            guard inWindow == (self.window != nil), let current = self.current else { return [] }
+            return [current.id]
+        } set: { path in
+            guard inWindow == (self.window != nil) else { return }
+            if let id = path.last {
+                if let p = self.waiting.first(where: { $0.id == id }) { self.show(p) }
+            } else {
+                self.seen.formUnion(self.waiting.map(\.id))
+                self.close()
             }
+        }
+    }
+
+    func request(_ id: UInt64) -> PendingRequest? {
+        [current, last].compactMap { $0 }.first { $0.id == id }
+    }
+
+    /// For a tapped notification.
+    func showList() {
+        if !sheetIsUp { tab = .requests }
+    }
+
+    func setPhase(_ phase: ScenePhase) {
+        self.phase = phase
+        updateCover()
+    }
+
+    /// The app may have gone to the app switcher behind a Face ID prompt. Not at
+    /// once, as iOS calls the app active again only a little later.
+    func promptClosed() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.updateCover() }
+    }
+
+    private func updateCover() {
+        // Inactive is also what a Face ID prompt over the app causes; the
+        // request stays visible behind the app's own prompts.
+        let now = phase == .background || (phase == .inactive && !app.authenticating.busy)
+        if covered != now { covered = now }
+    }
+
+    /// Whether something else hides the approval screen, which has no window of
+    /// its own.
+    var isUnderSheet: Bool { window == nil && sheetIsUp }
+
+    private var scene: UIWindowScene? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState != .unattached }
+    }
+
+    private var mainWindow: UIWindow? {
+        scene?.windows.first { $0.windowLevel == .normal && !$0.isHidden }
+    }
+
+    private var sheetIsUp: Bool {
+        func presents(_ vc: UIViewController) -> Bool {
+            if let sheet = vc.presentedViewController, !sheet.isBeingDismissed { return true }
+            return vc.children.contains(where: presents)
+        }
+        return mainWindow?.rootViewController.map(presents) ?? false
+    }
+
+    private func openWindow() {
+        guard let scene else { return }
+        let w = UIWindow(windowScene: scene)
+        w.windowLevel = .alert + 1
+        window = w
+        w.rootViewController = UIHostingController(rootView: RequestsView(app: app, inWindow: true))
+        w.makeKeyAndVisible()
+    }
+}
+
+/// The requests waiting for the user, then those that are over.
+struct RequestsView: View {
+    let app: AppModel
+    /// See `Approvals`.
+    let inWindow: Bool
+    @ObservedObject private var approvals: Approvals
+    @ObservedObject private var broker: RequestBroker
+    @ObservedObject private var history: RequestHistory
+    @ObservedObject private var node: NodeController
+    @ObservedObject private var search: RequestSearch
+
+    init(app: AppModel, inWindow: Bool) {
+        self.app = app
+        self.inWindow = inWindow
+        approvals = app.approvals
+        broker = app.broker
+        history = app.history
+        node = app.node
+        search = app.search
+    }
+
+    var body: some View {
+        NavigationStack(path: approvals.path(inWindow: inWindow)) {
+            List {
+                Section("Waiting") {
+                    if broker.queue.isEmpty { nothingWaiting }
+                    ForEach(broker.queue) { p in
+                        NavigationLink(value: p.id) { WaitingRow(pending: p) }
+                    }
+                }
+                Section("History") {
+                    if history.all.isEmpty {
+                        Text("No requests yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(history.all) { HistoryRow(entry: $0) }
+                }
+            }
+            .navigationTitle("Requests")
+            .toolbar {
+                if !history.all.isEmpty {
+                    Button("Clear history") { history.clear() }
+                }
+            }
+            .navigationDestination(for: UInt64.self) { id in
+                // Looked up by id, so the screen never turns into another request's.
+                if let p = approvals.request(id) {
+                    ApprovalView(app: app, approvals: approvals, pending: p).id(id)
+                }
+            }
+        }
+        .overlay {
+            if approvals.covered {
+                ZStack {
+                    Color(.systemBackground).ignoresSafeArea()
+                    Image(systemName: "lock.shield").font(.largeTitle).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var nothingWaiting: some View {
+        if case let .failed(error) = node.state {
+            Text("Hosts cannot reach phonetpm: \(error)").foregroundStyle(.red)
+        } else if search.looking {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("Looking for requests…")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("No request is waiting.")
+                Text("If you came from a notification, its request has expired. Start the login or decryption again.")
+                    .font(.footnote)
+            }
+            .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct WaitingRow: View {
+    @ObservedObject var pending: PendingRequest
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(pending.action).font(.headline)
+            Text(pending.keyLabel.map { "Key \($0) · \(pending.host)" } ?? pending.host)
+            if let d = pending.description { Text("Description from host: \(d)") }
+            if pending.disconnected {
+                Text("Connection lost, waiting for the host").font(.caption)
+            } else {
+                TimelineView(.periodic(from: .now, by: 1)) { now in
+                    let left = max(Int(pending.hostGivesUp.timeIntervalSince(now.date)), 0)
+                    Text(String(format: "Up to %ld:%02ld left", left / 60, left % 60)).font(.caption)
+                }
+            }
+        }
+    }
+}
+
+private struct HistoryRow: View {
+    let entry: HistoryEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(entry.action)
+                Spacer()
+                Text(entry.outcome.label).foregroundStyle(color)
+            }
+            .font(.headline)
+            let host = hostLabel(entry.hostName, entry.peerId)
+            let key = sanitizeText(entry.keyLabel, maxChars: maxNameChars)
+            Text(key.isEmpty ? host : "Key \(key) · \(host)")
+            if let d = entry.description {
+                Text("Description from host: \(sanitizeText(d, maxChars: maxDescriptionChars))")
+            }
+            if let r = entry.reason { Text(r) }
+            Text(entry.at.formatted(date: .abbreviated, time: .standard)).font(.caption)
+        }
+    }
+
+    private var color: Color {
+        switch entry.outcome {
+        case .approved: return .green
+        case .timedOut: return .orange
+        case .denied, .failed: return .red
         }
     }
 }
@@ -193,6 +390,8 @@ struct KeysView: View {
     @ObservedObject var keys: KeyStore
     @State private var showCreate = false
     @State private var toDelete: KeyMeta?
+    @State private var toRename: KeyMeta?
+    @State private var newLabel = ""
     @State private var error: String?
 
     var body: some View {
@@ -215,6 +414,18 @@ struct KeysView: View {
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button {
+                            newLabel = sanitizeText(key.label, maxChars: maxNameChars)
+                            toRename = key
+                        } label: { Label("Rename", systemImage: "pencil") }
+                        Button {
+                            UIPasteboard.general.string = KeyStore.publicKeyText(key)
+                        } label: { Label("Copy public key", systemImage: "doc.on.doc") }
+                        Button(role: .destructive) { toDelete = key } label: { Label("Delete", systemImage: "trash") }
+                    }
                     .swipeActions {
                         Button("Delete", role: .destructive) { toDelete = key }
                     }
@@ -225,7 +436,7 @@ struct KeysView: View {
                 Button { showCreate = true } label: { Image(systemName: "plus") }
             }
             .sheet(isPresented: $showCreate) {
-                CreateKeyView { label, kind in
+                CreateKeyView(keys: keys) { label, kind in
                     showCreate = false
                     DispatchQueue.global(qos: .userInitiated).async {
                         do {
@@ -249,6 +460,19 @@ struct KeysView: View {
                 Text("\(sanitizeText(key.label, maxChars: maxNameChars)) will be removed from this phone. Hosts using it will lose access.")
             }
             .alert(
+                "Rename key",
+                isPresented: Binding(get: { toRename != nil }, set: { if !$0 { toRename = nil } }),
+                presenting: toRename
+            ) { key in
+                TextField("Name", text: $newLabel)
+                Button("Rename") {
+                    do { try keys.rename(key.id, label: newLabel) } catch { self.error = "Rename failed: \(error)" }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Only the name changes. Hosts see it when they next connect.")
+            }
+            .alert(
                 error ?? "",
                 isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })
             ) {
@@ -259,6 +483,7 @@ struct KeysView: View {
 }
 
 struct CreateKeyView: View {
+    let keys: KeyStore
     let onCreate: (String, KeyMeta.Kind) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var label = ""
@@ -273,18 +498,22 @@ struct CreateKeyView: View {
                     Text("age").tag(KeyMeta.Kind.age)
                 }
                 .pickerStyle(.segmented)
+                if let problem, !clean.isEmpty {
+                    Text("This name does not work: \(problem.description).").foregroundStyle(.red)
+                }
             }
             .navigationTitle("New key")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { onCreate(clean, kind) }.disabled(clean.isEmpty)
+                    Button("Create") { onCreate(clean, kind) }.disabled(problem != nil)
                 }
             }
         }
     }
 
     private var clean: String { sanitizeText(label, maxChars: maxNameChars) }
+    private var problem: KeyStore.Failure? { keys.problem(label: label, kind: kind) }
 }
 
 // MARK: - Hosts
@@ -399,60 +628,25 @@ struct HostsView: View {
     }
 }
 
-// MARK: - History
-
-struct HistoryView: View {
-    @ObservedObject var history: RequestHistory
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if history.all.isEmpty {
-                    Text("No requests yet.").foregroundStyle(.secondary)
-                }
-                ForEach(history.all) { e in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("\(e.action) — \(e.outcome.label)")
-                            .font(.headline)
-                            .foregroundStyle(e.outcome == .approved ? Color.primary : Color.red)
-                        let host = hostLabel(e.hostName, e.peerId)
-                        let key = sanitizeText(e.keyLabel, maxChars: maxNameChars)
-                        Text(key.isEmpty ? host : "Key \(key) · \(host)")
-                        if let d = e.description {
-                            Text("Description from host: \(sanitizeText(d, maxChars: maxDescriptionChars))")
-                        }
-                        if let r = e.reason { Text(r) }
-                        Text(e.at.formatted(date: .abbreviated, time: .standard)).font(.caption)
-                    }
-                }
-            }
-            .navigationTitle("History")
-            .toolbar {
-                if !history.all.isEmpty {
-                    Button("Clear") { history.clear() }
-                }
-            }
-        }
-    }
-}
-
 // MARK: - Approval
 
-/// Full-screen approval for the queue head. Pairing: Approve asks for Face ID
+/// The only place to approve or deny a request. Pairing: Approve asks for Face ID
 /// or the passcode. Signing and ECDH: an explicit Approve tap, then the
 /// Secure Enclave's own Face ID / Touch ID prompt for that one operation.
 struct ApprovalView: View {
     let app: AppModel
-    let pending: PendingRequest
+    @ObservedObject var approvals: Approvals
+    @ObservedObject var pending: PendingRequest
     @ObservedObject private var hosts: PairedHosts
     @State private var working = false
-    /// Approve ignores taps until the request has been on screen for a
-    /// moment, so a tap meant for the app underneath cannot approve it.
+    /// The buttons ignore taps until the request has been on screen for a
+    /// moment, so a tap meant for what was there before does nothing.
     @State private var armed = false
 
-    init(app: AppModel, pending: PendingRequest) {
+    init(app: AppModel, approvals: Approvals, pending: PendingRequest) {
         self.app = app
-        self.pending = pending
+        _approvals = ObservedObject(wrappedValue: approvals)
+        _pending = ObservedObject(wrappedValue: pending)
         _hosts = ObservedObject(wrappedValue: app.hosts)
     }
 
@@ -461,15 +655,26 @@ struct ApprovalView: View {
         VStack(spacing: 16) {
             Spacer()
             if pending.isPair { pairBody } else { cryptoBody }
-            if working {
+            if let over = pending.over {
+                Text("Not approved").font(.headline)
+                Text(over)
+            } else if working {
                 ProgressView()
             } else {
+                if pending.disconnected {
+                    Text("The connection to the host was lost. Waiting for it to ask again…")
+                        .foregroundStyle(.secondary)
+                }
+                if let problem = pending.problem {
+                    Text(problem).foregroundStyle(.red)
+                }
                 HStack(spacing: 16) {
                     Button("Deny", role: .cancel) { pending.complete(.denied) }
                         .buttonStyle(.bordered)
+                        .disabled(!armed)
                     Button("Approve") { approve() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!armed)
+                        .disabled(!armed || pending.disconnected)
                 }
                 .controlSize(.large)
                 .padding(.top, 16)
@@ -478,11 +683,20 @@ struct ApprovalView: View {
         }
         .padding(24)
         .multilineTextAlignment(.center)
-        // Runs again for a new request and whenever the app comes back to the
-        // foreground, since the view is rebuilt after the privacy cover.
-        .task {
-            try? await Task.sleep(for: .seconds(1))
-            armed = true
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        // Each time the request is shown, also when the privacy cover goes, and
+        // after Face ID, so that a tap meant for its prompt does nothing.
+        .task(id: approvals.covered || working) {
+            armed = false
+            guard !approvals.covered, !working else { return }
+            // An alert may still come up over it, such as for a key that could
+            // not be created. Then the second starts anew once that is gone.
+            var shown = 0
+            while (try? await Task.sleep(for: .milliseconds(100))) != nil {
+                shown = approvals.isUnderSheet ? 0 : shown + 1
+                if armed != (shown >= 10) { armed.toggle() }
+            }
         }
     }
 
@@ -517,17 +731,23 @@ struct ApprovalView: View {
     }
 
     private func approve() {
+        guard armed, !working else { return }
         working = true
+        pending.problem = nil
         if pending.isPair {
             Task { @MainActor in
                 await app.approvePair(pending)
                 working = false
+                approvals.promptClosed()
             }
         } else {
             let p = pending
             DispatchQueue.global(qos: .userInitiated).async {
                 app.approveCrypto(p)
-                DispatchQueue.main.async { working = false }
+                DispatchQueue.main.async {
+                    working = false
+                    approvals.promptClosed()
+                }
             }
         }
     }

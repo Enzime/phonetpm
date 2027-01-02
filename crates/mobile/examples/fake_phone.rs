@@ -15,7 +15,7 @@ use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
 use p256::{PublicKey, SecretKey};
 use phonetpm_mobile::tagpq;
-use phonetpm_mobile::{Handler, KeyInfo, KeyKind, Node, Request, Response};
+use phonetpm_mobile::{Handler, KeyInfo, KeyKind, Node, Request, RequestEvent, Response};
 
 struct FakeKey {
     info: KeyInfo,
@@ -64,7 +64,7 @@ impl FakePhone {
 }
 
 impl Handler for FakePhone {
-    fn handle(&self, peer_id: String, request: Request) -> Response {
+    fn handle(&self, _request_id: u64, peer_id: String, request: Request) -> Response {
         eprintln!("[fake_phone] {peer_id}: {request:?}");
         if let Request::Pair { host_name } = &request {
             eprintln!("[fake_phone] auto-approving pair from {host_name}");
@@ -125,6 +125,11 @@ impl Handler for FakePhone {
                 None => Response::UnknownKey,
             },
         }
+    }
+
+    /// Every request is answered at once, so there is nothing to take back.
+    fn request_changed(&self, _request_id: u64, _event: RequestEvent) -> bool {
+        true
     }
 
     /// Mirrors the app: paired peers, or anyone while nobody is paired yet.

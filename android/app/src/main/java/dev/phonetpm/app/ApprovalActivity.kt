@@ -63,6 +63,11 @@ class ApprovalActivity : FragmentActivity() {
         val privateKey: PrivateKey?,
         val signature: Signature?,
     ) {
+        private val resumed = pending.resumed
+
+        /** False if the host asked again meanwhile; that needs its own approval. */
+        val current: Boolean get() = pending.resumed == resumed
+
         /** Set once [BiometricPrompt.cancelAuthentication] was called for it. */
         var cancelled = false
     }
@@ -99,10 +104,12 @@ class ApprovalActivity : FragmentActivity() {
                     app.hosts.add(auth.pending.peerId, auth.pending.hostName)
                     RequestBroker.complete(auth.pending, Response.Paired(app.push.endpoint))
                     PairingWindow.close()
-                } else {
-                    RequestBroker.complete(auth.pending, finishCrypto(auth, result))
+                } else if (auth.current) {
+                    val response = finishCrypto(auth, result)
+                    if (auth.current) RequestBroker.complete(auth.pending, response)
                 }
             }
+            // Prompts again if the request is still undecided.
             advance()
         }
     }

@@ -12,6 +12,7 @@ use tracing::{error, info};
 use phonetpm::agekey::{tagpq_recipient, Identity, Recipient, TagPqIdentity};
 use phonetpm::config::{self, Config};
 use phonetpm::control;
+use phonetpm::keylist::KeyList;
 use phonetpm::proto::{self, KeyInfo, KeyKind, Request, Response};
 use phonetpm::sshagent::{self, Agent};
 use phonetpm::transport::{self, Phone};
@@ -254,7 +255,8 @@ async fn daemon(activated: Option<Activated>) -> Result<()> {
     let secret = config::load_secret()?;
     let endpoint = transport::bind(secret).await?;
     info!(host = %endpoint.id(), phone = %phone_id, "endpoint bound");
-    let phone = Arc::new(Phone::new(endpoint, phone_id).with_push(cfg.push_endpoint)?);
+    let keys = KeyList::load(config::keys_path()?, phone_id);
+    let phone = Arc::new(Phone::new(endpoint, phone_id).with_push(cfg.push_endpoint)?.with_keys(keys));
 
     // Socket files we created ourselves and must remove on exit; systemd owns
     // the activated ones.

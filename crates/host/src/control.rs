@@ -5,14 +5,15 @@
 //! could be used by local processes to get uninformed approvals (signatures,
 //! pairing).
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config;
 use crate::proto::{self, Request, Response};
@@ -37,6 +38,25 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: serde::Serialize>(w: &mut W, 
     Ok(())
 }
 
+/// Runs `work` for the client behind `r`, or drops it if the client hangs up
+/// first: its request must not stay on the phone for the user to approve.
+/// `None` then. Clients keep their side open until they have the answer. What
+/// they send early stays in the buffer, but hides that they hang up later.
+pub async fn while_connected<R: AsyncBufRead + Unpin, T>(r: &mut R, work: impl Future<Output = T>) -> Option<T> {
+    let hung_up = async {
+        if let Ok([_, ..]) = r.fill_buf().await {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        done = work => Some(done),
+        () = hung_up => {
+            info!("client hung up, dropping its request");
+            None
+        }
+    }
+}
+
 pub async fn serve(listener: UnixListener, phone: Arc<Phone>) {
     loop {
         let (stream, _) = match listener.accept().await {
@@ -55,20 +75,25 @@ pub async fn serve(listener: UnixListener, phone: Arc<Phone>) {
     }
 }
 
-async fn handle(mut stream: tokio::net::UnixStream, phone: Arc<Phone>) -> Result<()> {
-    while let Some(body) = read_frame(&mut stream).await? {
+async fn handle(stream: tokio::net::UnixStream, phone: Arc<Phone>) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    while let Some(body) = read_frame(&mut read).await? {
         let req: Request = proto::decode(&body)?;
         let resp = match req {
-            Request::ListKeys | Request::Ecdh { .. } | Request::Unwrap { .. } => match phone.request(&req).await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    warn!("forwarding control request failed: {e:#}");
-                    Response::Error(format!("{e:#}"))
+            Request::ListKeys | Request::Ecdh { .. } | Request::Unwrap { .. } => {
+                match while_connected(&mut read, phone.request(&req)).await {
+                    Some(Ok(resp)) => resp,
+                    Some(Err(e)) => {
+                        warn!("forwarding control request failed: {e:#}");
+                        Response::Error(format!("{e:#}"))
+                    }
+                    None => return Ok(()),
                 }
-            },
+            }
             _ => Response::Error("not allowed over the control socket".into()),
         };
-        write_frame(&mut stream, &resp).await?;
+        write_frame(&mut write, &resp).await?;
     }
     Ok(())
 }
@@ -98,5 +123,45 @@ impl Client {
         let mut body = vec![0u8; len];
         self.stream.read_exact(&mut body).context("reading daemon response")?;
         Ok(proto::decode(&body)?)
+    }
+}
+
+/// Needs sockets, which the macOS build sandbox forbids.
+#[cfg(test)]
+mod with_phone {
+    use super::*;
+    use crate::testphone::TestPhone;
+
+    fn ecdh(key_id: &str) -> Request {
+        Request::Ecdh { key_id: key_id.into(), peer_public_key: vec![1], description: None }
+    }
+
+    #[tokio::test]
+    async fn interrupted_age_takes_its_request_back() {
+        let (mut user, phone) = TestPhone::start().await;
+        let phone = Arc::new(phone);
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(handle(server, phone.clone()));
+        write_frame(&mut client, &ecdh("k")).await.unwrap();
+        let mut asked = user.next().await;
+        drop(client);
+        asked.given_up().await;
+    }
+
+    #[tokio::test]
+    async fn requests_sent_at_once_are_answered_in_turn() {
+        let (mut user, phone) = TestPhone::start().await;
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(handle(server, Arc::new(phone)));
+        for id in ["a", "b"] {
+            write_frame(&mut client, &ecdh(id)).await.unwrap();
+        }
+        for (id, secret) in [("a", 1), ("b", 2)] {
+            let asked = user.next().await;
+            assert_eq!(asked.request, ecdh(id));
+            asked.answer(&Response::SharedSecret(vec![secret])).await;
+            let body = read_frame(&mut client).await.unwrap().unwrap();
+            assert_eq!(proto::decode::<Response>(&body).unwrap(), Response::SharedSecret(vec![secret]));
+        }
     }
 }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 const SECRET_FILE: &str = "secret.key";
 const CONFIG_FILE: &str = "config.toml";
+const KEYS_FILE: &str = "keys.toml";
 pub const AGENT_SOCK: &str = "agent.sock";
 pub const CONTROL_SOCK: &str = "control.sock";
 /// Overrides the control socket path (used by the age plugin).
@@ -50,18 +51,26 @@ pub fn load_config() -> Result<Config> {
 }
 
 pub fn save_config(cfg: &Config) -> Result<()> {
-    let dir = config_dir()?;
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(CONFIG_FILE);
-    let text = toml::to_string(cfg)?;
-    // Write a private temp file next to the config and rename it over, so a
-    // crash never leaves a truncated config and it is never world-readable.
-    let tmp = dir.join(format!(".{CONFIG_FILE}.{:016x}.tmp", rand::random::<u64>()));
+    write_private(&config_dir()?.join(CONFIG_FILE), &toml::to_string(cfg)?)
+}
+
+/// Where [`crate::keylist`] keeps the phone's SSH keys.
+pub fn keys_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join(KEYS_FILE))
+}
+
+/// Writes a file with mode 0600, and its directory if missing.
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Write a private temp file next to it and rename it over, so a crash
+    // never leaves a truncated file and it is never world-readable.
+    let tmp = dir.join(format!(".phonetpm.{:016x}.tmp", rand::random::<u64>()));
     let written = (|| {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);

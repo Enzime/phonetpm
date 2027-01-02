@@ -120,11 +120,22 @@ that URL is platform-specific: see [Android](#let-the-phone-sleep-unifiedpush)
 and [iPhone](#wake-up-via-ntfy).
 
 When a request comes in and there is no live connection, the daemon POSTs
-`wake` to that URL and keeps trying to connect for up to 30 s. The push
-carries no data, and the push server only learns that this host wants to talk
-to the phone. A phone whose push endpoint is a plain ntfy topic marks it with
+`wake` to that URL and keeps trying to connect. The push
+says at most whether there is something to approve, and the push server only
+learns that this host wants to talk to the phone. A phone whose push endpoint is a plain ntfy topic marks it with
 `#tap` (never sent to the server). The daemon then sends a notification that
-opens the app when tapped, and waits up to 60 s instead.
+opens the app when tapped.
+
+A request ends after 110 s in all, as sshd gives a login 120 s by default. If
+the connection dies before the answer, for example because the app was closed,
+the daemon sends the same request again until then, without another push. The
+phone treats it as the one it already shows. If an approval was lost that way,
+it has to be given again. Interrupting `ssh` or `age` takes the request back.
+
+The daemon keeps the phone's SSH public keys in `keys.toml` next to
+`config.toml`, so `ssh` learns of them without the phone, and only a login that
+uses one of them wakes it. The list is updated whenever the phone is connected.
+After creating a key, `phonetpm keys` fetches it at once.
 
 Pairing changed the wire format (`Paired` now carries the push endpoint), so
 the host and the app need to be updated together. The host only stores and
@@ -241,6 +252,10 @@ takes an Approve tap, then Face ID or Touch ID. Differences from Android:
 - There is no passcode fallback, and enrolling another face or finger makes
   existing keys unusable.
 - There are no post-quantum age keys. Requests for one are refused.
+- Tap and hold a key to rename it or to copy its public key. Hosts see a new name
+  the next time they connect.
+- The Requests tab lists the requests that are waiting, then the history. Going
+  back from a request leaves it waiting.
 - iOS suspends apps in the background, so there is no always-on mode: the
   node runs while the app is open and for about 25 s after. Hosts wake it
   through [ntfy](#wake-up-via-ntfy).
@@ -383,8 +398,8 @@ Both apps:
 - Notifications only say that there is a phonetpm request; the details are on
   the approval screen.
 - Relays only see ciphertext; connections upgrade to direct paths when possible.
-- The host never logs request or response payloads, writes `config.toml` with
-  mode 0600, and zeroizes ECDH secrets and file keys after use.
+- The host never logs request or response payloads, writes `config.toml` and
+  `keys.toml` with mode 0600, and zeroizes ECDH secrets and file keys after use.
 
 Android:
 
@@ -408,11 +423,12 @@ Android:
 iPhone:
 
 - Every operation authenticates a fresh `LAContext` that is used only for that
-  request, so one Face ID check never covers a second request. If it fails, the
-  app says why; the host only learns that the request was denied.
+  attempt, so one Face ID check never covers a second request. If it fails or is
+  cancelled, the request stays on screen and the host is told nothing; only the
+  Deny button denies.
 - The iroh identity, paired hosts and key metadata are in the Keychain, for
   this device only, and the request history is excluded from backups. The
-  approval screen is hidden in the app switcher. A reinstall after deleting
+  Requests tab is hidden in the app switcher. A reinstall after deleting
   the app wipes what the old one left in the Keychain, so it starts fresh and
   has to be paired again.
 

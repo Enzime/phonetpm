@@ -1,4 +1,3 @@
-import CryptoTokenKit
 import Foundation
 import LocalAuthentication
 
@@ -18,12 +17,13 @@ final class AppModel: @unchecked Sendable {
     let push: PushSettings
     let notifier = Notifier()
     let activity = Activity()
+    let search = RequestSearch()
     /// Biometric prompts this app has up; the privacy cover stays off for them.
     let authenticating = Activity()
     let broker: RequestBroker
     /// Created lazily on the main thread (they use UIKit).
     private(set) lazy var node = NodeController(app: self)
-    private(set) lazy var approvals = ApprovalWindow(app: self)
+    private(set) lazy var approvals = Approvals(app: self)
 
     private init() {
         // Before anything reads the Keychain.
@@ -67,18 +67,21 @@ final class AppModel: @unchecked Sendable {
     }
 
     /// Approves a pairing after the device owner authenticates (Face ID,
-    /// Touch ID or passcode). A cancelled prompt leaves the request up.
+    /// Touch ID or passcode). A cancelled or failed prompt leaves the request
+    /// up, as in `approveCrypto`.
     func approvePair(_ p: PendingRequest) async {
         guard p.isPair, !p.decided else { return }
         let ctx = LAContext()
         guard p.attach(ctx) else { return }
+        defer { p.detach(ctx) }
         do {
             let ok = try await authenticating.runAsync {
                 try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Pair new host \(p.host)")
             }
             guard ok else { return }
         } catch {
-            broker.explain(p, KeyStore.explain(error))
+            let problem = KeyStore.explain(error)
+            await MainActor.run { p.problem = problem }
             return
         }
         // The window ran out while the sheet was up: that pairing is over.
@@ -102,14 +105,19 @@ final class AppModel: @unchecked Sendable {
 
     /// Runs a signature or ECDH the user just approved with a tap. Face ID /
     /// Touch ID is then asked for this one operation, so a passive face match
-    /// alone never approves anything. Blocks while the prompt is up: call off
-    /// the main thread.
+    /// alone never approves anything. If the prompt is cancelled, fails or is
+    /// closed by iOS, the request stays up and the host is told nothing: only
+    /// the Deny button denies. Blocks while the prompt is up: call off the main
+    /// thread.
     func approveCrypto(_ p: PendingRequest) {
-        guard !p.decided else { return }
-        p.complete(performCrypto(p))
+        guard !p.decided, let response = performCrypto(p) else { return }
+        p.complete(response)
     }
 
-    private func performCrypto(_ p: PendingRequest) -> Response {
+    /// What to answer. Nil if that is done already, the request is over or it
+    /// still needs an approval.
+    private func performCrypto(_ p: PendingRequest) -> Response? {
+        let connection = p.connection
         // Removed while the sheet was up.
         guard hosts.isPaired(p.peerId) else { return .denied }
         guard let keyId = p.keyId, let meta = keys.find(keyId) else { return .unknownKey }
@@ -125,51 +133,47 @@ final class AppModel: @unchecked Sendable {
 
         let ctx = KeyStore.context()
         // The prompt is cancelled if the request is answered elsewhere.
-        guard p.attach(ctx) else { return .denied }
+        guard p.attach(ctx) else { return nil }
+        defer { p.detach(ctx) }
         let reason = "\(p.action) with \(p.keyLabel ?? keyId) for \(p.host)"
         // Asked here rather than inside CryptoKit, whose errors for a
-        // cancelled prompt are not reliably LocalAuthentication ones. The host
-        // only learns that it was denied, whatever the reason.
+        // cancelled prompt are not reliably LocalAuthentication ones.
         do {
             try authenticating.run { try KeyStore.authorize(ctx, kind: kind, reason: reason) }
         } catch {
-            broker.explain(p, KeyStore.explain(error))
-            return .denied
+            let problem = KeyStore.explain(error)
+            DispatchQueue.main.async { p.problem = problem }
+            return nil
         }
+        let stillWaiting = {
+            if p.isWaiting(on: connection) { return true }
+            DispatchQueue.main.async {
+                p.problem = "The connection to the host was lost while you approved, so it did not get the answer. Approve again."
+            }
+            return false
+        }
+        guard stillWaiting() else { return nil }
         do {
+            let response: Response
             switch p.request {
             case let .sign(_, data, _):
-                return .signature(der: try keys.sign(meta, data: data, context: ctx))
+                response = .signature(der: try keys.sign(meta, data: data, context: ctx))
             case let .ecdh(_, peer, _):
-                return .sharedSecret(secret: try keys.ecdh(meta, peerSpki: peer, context: ctx))
+                response = .sharedSecret(secret: try keys.ecdh(meta, peerSpki: peer, context: ctx))
             default:
                 return .denied
             }
+            if !p.complete(response, on: connection) { _ = stillWaiting() }
+            return nil
         } catch let e as KeyStore.Failure {
             return .error(message: e.description)
         } catch {
-            // Face ID just passed, so most likely the key itself is refused.
-            broker.explain(p, "The Secure Enclave refused the key. Keys stop working when Face ID or Touch ID is set up again; then you need a new one. (\((error as NSError).domain) \((error as NSError).code))")
-            if Self.isRefusal(error) { return .denied }
+            // Face ID just passed, so most likely the key itself is refused,
+            // and trying again would not help.
+            p.explain("The Secure Enclave refused the key. Keys stop working when Face ID or Touch ID is set up again; then you need a new one. (\((error as NSError).domain) \((error as NSError).code))")
             // Details stay on the phone; the host only learns that it failed.
             return .error(message: "the Secure Enclave operation failed")
         }
-    }
-
-    /// A cancelled or failed authentication, as LocalAuthentication or
-    /// CryptoTokenKit report it (directly or wrapped by CryptoKit).
-    private static func isRefusal(_ error: Error) -> Bool {
-        var next: NSError? = error as NSError
-        while let ns = next {
-            if ns.domain == LAErrorDomain { return true }
-            if ns.domain == TKError.errorDomain,
-               [TKError.Code.canceledByUser.rawValue, TKError.Code.authenticationFailed.rawValue].contains(ns.code)
-            {
-                return true
-            }
-            next = ns.userInfo[NSUnderlyingErrorKey] as? NSError
-        }
-        return false
     }
 
     /// Removing a host also denies whatever it is still waiting for.

@@ -53,7 +53,8 @@
         # Skip crane's extra `cargo check` of the dependencies.
         cargoCheckCommand = "true";
         # The macOS build sandbox does not allow binding sockets.
-        cargoTestExtraArgs = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "-- --skip=link_negotiates_x25519mlkem768 --skip=only_tap_endpoints_get_a_notification";
+        # So the phone library, whose tests all do, is tested on Linux only.
+        cargoTestExtraArgs = if !pkgs.stdenv.hostPlatform.isDarwin then "-p phonetpm-mobile" else "-- --skip=link_negotiates_x25519mlkem768 --skip=only_tap_endpoints_get_a_notification --skip=with_phone::";
         meta = {
           description = "phone as a biometric ssh-agent / age backend (host side)";
           license = pkgs.lib.licenses.mit;

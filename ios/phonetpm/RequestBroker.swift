@@ -2,7 +2,8 @@ import Foundation
 import LocalAuthentication
 
 /// A request from a host that needs the user's decision on screen.
-final class PendingRequest: Identifiable, @unchecked Sendable {
+final class PendingRequest: ObservableObject, Identifiable, @unchecked Sendable {
+    /// The library's id for the request.
     let id: UInt64
     let peerId: String
     /// Sanitized paired host name, or the sanitized name the peer claims while pairing.
@@ -17,9 +18,27 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
     /// Sanitized free text the requester attached, if any.
     let description: String?
 
+    /// Why the last attempt to approve it failed, while it is still waiting.
+    /// Main thread.
+    @Published var problem: String?
+    /// Why it ended, if not by the user's answer. Set before it leaves the
+    /// queue. Main thread.
+    @Published fileprivate(set) var over: String?
+    /// When the host gives up at the latest. Main thread.
+    @Published private(set) var hostGivesUp: Date
+    /// The connection was lost and the host has not asked again yet, so it
+    /// cannot be approved right now. Main-thread copy for the UI.
+    @Published private(set) var disconnected = false
+
     private let lock = NSLock()
     private var result: Response?
     private var failure: String?
+    private var connected = true
+    /// How often the host asked again.
+    private var resumed = 0
+    private var deadline: DispatchTime
+    /// The host went away before the user answered.
+    private var expired = false
     /// The context of the biometric prompt running for this request, if any.
     private var context: LAContext?
     private let done = DispatchSemaphore(value: 0)
@@ -32,9 +51,11 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
         self.request = request
         self.keyLabel = keyLabel
         host = hostLabel(hostName, peerId)
+        var timeout = RequestBroker.timeout
         let raw: String?
         switch request {
         case .pair:
+            timeout = RequestBroker.pairTimeout
             action = "Pairing"
             keyId = nil
             raw = nil
@@ -49,6 +70,8 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
         case .listKeys, .pushEndpoint, .unwrap:
             return nil
         }
+        deadline = .now() + timeout
+        hostGivesUp = Date() + min(timeout, RequestBroker.hostTimeout)
         let clean = raw.map { sanitizeText($0, maxChars: maxDescriptionChars) }
         description = (clean?.isEmpty ?? true) ? nil : clean
     }
@@ -63,15 +86,67 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
 
     var response: Response? { lock.withLock { result } }
 
-    /// Why Face ID / Touch ID or the key failed for this request, if it did.
+    /// Identifies the connection to approve for; see `isWaiting`.
+    var connection: Int { lock.withLock { resumed } }
+
+    /// Whether the host still waits on the same connection. If it has asked
+    /// again since, that may be for another command, which the user has not
+    /// approved yet: decrypting a file twice makes the same request twice.
+    func isWaiting(on connection: Int) -> Bool {
+        lock.withLock { result == nil && connected && resumed == connection }
+    }
+
+    /// Why the request failed, if there is more to say than its outcome.
     var reason: String? { lock.withLock { failure } }
 
-    /// Keeps `reason` unless the request was already answered; false then.
-    fileprivate func explain(_ reason: String) -> Bool {
+    /// Tells the user why the approved request is about to fail. The host is
+    /// not told.
+    func explain(_ reason: String) {
         lock.withLock {
-            guard result == nil else { return false }
+            guard result == nil else { return }
             failure = reason
+            DispatchQueue.main.async { self.over = reason }
+        }
+    }
+
+    /// False if already answered.
+    fileprivate func setConnected(_ now: Bool) -> Bool {
+        let open: Bool = lock.withLock {
+            guard result == nil else { return false }
+            connected = now
+            if now {
+                resumed += 1
+                // The host has just asked again, so its time starts anew.
+                deadline = .now() + RequestBroker.timeout
+            }
             return true
+        }
+        guard open else { return false }
+        DispatchQueue.main.async {
+            self.disconnected = !now
+            if now { self.hostGivesUp = Date() + RequestBroker.hostTimeout }
+        }
+        return true
+    }
+
+    /// Ends the request without an answer from the user.
+    fileprivate func end(_ reason: String, _ outcome: Outcome, _ response: Response) {
+        // Not at all if the user was first.
+        complete(response, failure: response) {
+            failure = reason
+            expired = outcome == .timedOut
+            DispatchQueue.main.async { self.over = reason }
+        }
+    }
+
+    fileprivate var outcome: Outcome {
+        lock.withLock {
+            if expired { return .timedOut }
+            switch result {
+            case .paired, .signature, .sharedSecret: return .approved
+            case .denied: return .denied
+            default: return .failed
+            }
         }
     }
 
@@ -83,12 +158,20 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
         complete(response, failure: response) {}
     }
 
+    /// Like `complete`, but only if `isWaiting(on: connection)` still holds.
+    func complete(_ response: Response, on connection: Int) -> Bool {
+        complete(response, failure: response, on: connection) {}
+    }
+
     /// Like `complete`, but first runs `commit`, with nothing else able to
     /// answer in between. If `commit` throws, answers with `failure` instead.
     @discardableResult
-    func complete(_ response: Response, failure: Response, after commit: () throws -> Void) -> Bool {
+    func complete(
+        _ response: Response, failure: Response, on connection: Int? = nil, after commit: () throws -> Void
+    ) -> Bool {
         let (first, ctx): (Bool, LAContext?) = lock.withLock {
             guard result == nil else { return (false, nil) }
+            if let connection, !connected || resumed != connection { return (false, nil) }
             do {
                 try commit()
                 result = response
@@ -105,28 +188,43 @@ final class PendingRequest: Identifiable, @unchecked Sendable {
 
     /// Ties the context of a biometric prompt to this request, so that
     /// `complete` can cancel it. Returns false (and cancels the context) if
-    /// the request was already answered.
+    /// the request was already answered or has a prompt up, as after a double
+    /// tap. To be followed by `detach`.
     func attach(_ ctx: LAContext) -> Bool {
-        let open: Bool = lock.withLock {
-            guard result == nil else { return false }
+        let free: Bool = lock.withLock {
+            guard result == nil, context == nil else { return false }
             context = ctx
             return true
         }
-        if !open { ctx.invalidate() }
-        return open
+        if !free { ctx.invalidate() }
+        return free
+    }
+
+    func detach(_ ctx: LAContext) {
+        lock.withLock {
+            if context === ctx { context = nil }
+        }
     }
 
     /// Blocks until answered; false on timeout.
-    fileprivate func wait(seconds: Double) -> Bool {
-        done.wait(timeout: .now() + seconds) == .success
+    fileprivate func wait() -> Bool {
+        while true {
+            let until = lock.withLock { deadline }
+            if done.wait(timeout: until) == .success { return true }
+            if lock.withLock({ deadline }) <= until { return false }
+        }
     }
 }
 
 /// Bridges the Rust handler threads (which must block until the user decides)
-/// and the approval sheet (which shows `queue` head-first). A request that is
-/// not decided within `timeout` resolves to `.denied`.
+/// and the Requests tab, which shows `queue`. A request that is
+/// not decided in time resolves to `.denied`.
 final class RequestBroker: ObservableObject, @unchecked Sendable {
-    static let timeout: Double = 60
+    static let pairTimeout: Double = 60
+    /// Longer than hosts wait, so that they decide when a request is over.
+    static let timeout: Double = 120
+    /// How long hosts wait, for the user to see.
+    static let hostTimeout: Double = 110
 
     private let keys: KeyStore
     private let history: RequestHistory
@@ -136,12 +234,8 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
     /// Guards admission to `items` against `denyWhere` sweeps.
     private let lock = NSLock()
     private var items: [PendingRequest] = []
-    private var seq: UInt64 = 0
     /// Main-thread copy for the UI.
     @Published private(set) var queue: [PendingRequest] = []
-    /// Why the last approved request failed, until the user has seen it. Main
-    /// thread.
-    @Published var notice: String?
 
     init(keys: KeyStore, history: RequestHistory, window: PairingWindow, notifier: Notifier) {
         self.keys = keys
@@ -154,7 +248,7 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
     /// request times out. A Pair is denied at once, without any UI, unless the
     /// pairing window is open, no other Pair is waiting and this peer was not
     /// refused in the window before.
-    func submit(peerId: String, hostName: String, request: Request) -> Response {
+    func submit(id: UInt64, peerId: String, hostName: String, request: Request) -> Response {
         let keyLabel: String?
         switch request {
         case let .sign(keyId, _, _), let .ecdh(keyId, _, _):
@@ -163,9 +257,8 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
             keyLabel = nil
         }
         let admitted: (PendingRequest, Double?)? = lock.withLock {
-            seq += 1
             guard let pending = PendingRequest(
-                id: seq, peerId: peerId, hostName: hostName, request: request, keyLabel: keyLabel
+                id: id, peerId: peerId, hostName: hostName, request: request, keyLabel: keyLabel
             ) else { return nil }
             var w: Double?
             if pending.isPair {
@@ -182,10 +275,7 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
         publish()
         notifier.requestArrived(isPair: pending.isPair)
 
-        var timedOut = false
-        if !pending.wait(seconds: Self.timeout) {
-            timedOut = pending.complete(.denied)
-        }
+        if !pending.wait() { pending.end("It timed out before you approved it.", .timedOut, .denied) }
         let response = pending.response ?? .denied
         let empty: Bool = lock.withLock {
             items.removeAll { $0 === pending }
@@ -195,24 +285,17 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
         if empty { notifier.clear() }
 
         // A peer the user refused (or let time out) may not take the pairing
-        // slot again in this window. A pairing abandoned because the node
-        // stopped does not count.
+        // slot again in this window. One that took its request back, or a node
+        // that stopped, does not count.
         if let w = pairWindow, case .denied = response {
             window.refuse(peerId, window: w)
         }
-        record(pending, timedOut ? .timedOut : Self.outcome(of: response))
+        record(pending)
         return response
     }
 
-    private static func outcome(of response: Response) -> Outcome {
-        switch response {
-        case .paired, .signature, .sharedSecret: return .approved
-        case .denied: return .denied
-        default: return .failed
-        }
-    }
-
-    private func record(_ p: PendingRequest, _ outcome: Outcome) {
+    private func record(_ p: PendingRequest) {
+        let outcome = p.outcome
         history.record(HistoryEntry(
             at: Date(), hostName: p.hostName, peerId: p.peerId, action: p.action,
             keyLabel: p.keyLabel ?? "", description: p.description, outcome: outcome,
@@ -220,11 +303,21 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
         ))
     }
 
-    /// Tells the user why approving `p` failed, on screen and in the history;
-    /// the host is not told. Call before answering `p`.
-    func explain(_ p: PendingRequest, _ reason: String?) {
-        guard let reason, p.explain(reason) else { return }
-        DispatchQueue.main.async { self.notice = reason }
+    /// What became of a request while `submit` runs for it. False if it is not
+    /// queued (yet), or already answered.
+    func changed(id: UInt64, event: RequestEvent) -> Bool {
+        guard let p = lock.withLock({ items.first { $0.id == id } }) else { return false }
+        // Nobody gets to see this response.
+        let none = Response.error(message: "the request is over")
+        // Outside `lock`: ending it may cancel a biometric prompt.
+        switch event {
+        case .disconnected: return p.setConnected(false)
+        case .resumed: return p.setConnected(true)
+        case .cancelled: p.end("The host stopped waiting for an answer.", .timedOut, none)
+        case .hostLost: p.end("The connection to the host was lost, and it did not ask again.", .timedOut, none)
+        case .stopped: p.end("phonetpm was closed before you answered. A host that is still waiting asks again when you open it.", .failed, none)
+        }
+        return true
     }
 
     /// Denies every queued or in-flight request from `peerId`, e.g. after the host was removed.
@@ -232,13 +325,6 @@ final class RequestBroker: ObservableObject, @unchecked Sendable {
 
     /// Denies a pairing request still waiting for the user.
     func denyPairing() { denyWhere { $0.isPair } }
-
-    /// Answers everything with an error when the node stops and no answer
-    /// could reach the host anyway; history records these as failed.
-    func abandonAll() {
-        let waiting = lock.withLock { items }
-        for p in waiting { p.complete(.error(message: "phonetpm stopped before the request was answered")) }
-    }
 
     private func denyWhere(_ predicate: (PendingRequest) -> Bool) {
         let matching = lock.withLock { items.filter(predicate) }

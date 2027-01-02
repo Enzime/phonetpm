@@ -59,6 +59,24 @@ final class Activity: @unchecked Sendable {
     }
 }
 
+/// Whether the app was opened only just now, so that a waiting host may not
+/// have connected yet. Main thread only.
+final class RequestSearch: ObservableObject {
+    /// An attempt of a waiting host to connect can take 10 s.
+    private static let duration: Double = 15
+
+    @Published private(set) var looking = false
+    private var timer: Timer?
+
+    func begin() {
+        looking = true
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: Self.duration, repeats: false) { [weak self] _ in
+            self?.looking = false
+        }
+    }
+}
+
 /// Invoked by the Rust node on a worker thread. Enforces pairing and key
 /// existence here; anything needing the user goes through `RequestBroker`.
 final class NodeHandler: Handler, @unchecked Sendable {
@@ -71,7 +89,11 @@ final class NodeHandler: Handler, @unchecked Sendable {
         app.hosts.isPaired(peerId) || app.window.isOpen
     }
 
-    func handle(peerId: String, request: Request) -> Response {
+    func requestChanged(requestId: UInt64, event: RequestEvent) -> Bool {
+        app.broker.changed(id: requestId, event: event)
+    }
+
+    func handle(requestId: UInt64, peerId: String, request: Request) -> Response {
         guard let host = app.hosts.find(peerId) else {
             // Denied without any UI unless the user opened the pairing window.
             // A pending pairing counts as activity, so the background grace
@@ -79,26 +101,26 @@ final class NodeHandler: Handler, @unchecked Sendable {
             if case let .pair(hostName) = request {
                 return app.activity.run {
                     app.broker.submit(
-                        peerId: peerId, hostName: sanitizeText(hostName, maxChars: maxNameChars), request: request
+                        id: requestId, peerId: peerId, hostName: sanitizeText(hostName, maxChars: maxNameChars), request: request
                     )
                 }
             }
             return .denied
         }
-        return app.activity.run { dispatch(host, request) }
+        return app.activity.run { dispatch(host, requestId, request) }
     }
 
-    private func dispatch(_ host: PairedHost, _ request: Request) -> Response {
+    private func dispatch(_ host: PairedHost, _ id: UInt64, _ request: Request) -> Response {
         switch request {
         case .pair: return .paired(pushEndpoint: app.push.endpoint)
         case .listKeys: return .keys(keys: app.keys.keyInfos())
         case .pushEndpoint: return .pushEndpoint(endpoint: app.push.endpoint)
-        case let .sign(keyId, _, _): return gated(host, keyId, .ssh, request)
+        case let .sign(keyId, _, _): return gated(host, id, keyId, .ssh, request)
         case let .ecdh(keyId, peer, _):
             if app.keys.find(keyId) != nil, KeyStore.peerKey(peer) == nil {
                 return .error(message: "peer key is not an uncompressed P-256 point on the curve")
             }
-            return gated(host, keyId, .age, request)
+            return gated(host, id, keyId, .age, request)
         // Only post-quantum age keys answer this, and this app has none.
         case .unwrap: return .error(message: "the iPhone app does not support post-quantum age keys")
         }
@@ -107,13 +129,15 @@ final class NodeHandler: Handler, @unchecked Sendable {
     /// The Secure Enclave would happily sign with an age key or run ECDH
     /// with an SSH key (unlike Android's Keystore, which binds a key to its
     /// purpose), so the kind is checked here, before any UI.
-    private func gated(_ host: PairedHost, _ keyId: String, _ kind: KeyMeta.Kind, _ request: Request) -> Response {
+    private func gated(
+        _ host: PairedHost, _ id: UInt64, _ keyId: String, _ kind: KeyMeta.Kind, _ request: Request
+    ) -> Response {
         guard let meta = app.keys.find(keyId) else { return .unknownKey }
         guard meta.kind == kind else {
             return .error(message: kind == .ssh ? "key is not an SSH key" : "key is not an age key")
         }
         let response = app.broker.submit(
-            peerId: host.peerId, hostName: sanitizeText(host.hostName, maxChars: maxNameChars), request: request
+            id: id, peerId: host.peerId, hostName: sanitizeText(host.hostName, maxChars: maxNameChars), request: request
         )
         // The user may have removed the host while deciding; it gets nothing then.
         return app.hosts.isPaired(host.peerId) ? response : .denied
@@ -130,6 +154,8 @@ final class NodeController: ObservableObject {
 
     /// How long the node outlives the app going to the background.
     private static let grace: Double = 25
+    /// Background time kept for closing the connections.
+    private static let closing: Double = 5
 
     @Published private(set) var state: State = .stopped
 
@@ -138,6 +164,7 @@ final class NodeController: ObservableObject {
     private var wantRunning = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var stopTimer: Timer?
+    private var backgroundSince: Double?
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "dev.phonetpm.path")
 
@@ -155,6 +182,12 @@ final class NodeController: ObservableObject {
 
     func start() {
         cancelStop()
+        // Still up after that long: iOS suspended the app with it, which kills
+        // its sockets. iroh does not watch for that on iOS, so start over.
+        if let since = backgroundSince, node != nil, monotonicSeconds() - since > Self.grace + 10 {
+            stopNow()
+        }
+        backgroundSince = nil
         wantRunning = true
         guard node == nil, state != .starting else { return }
         guard let identity = app.identity else {
@@ -183,16 +216,23 @@ final class NodeController: ObservableObject {
     }
 
     /// The app went to the background: keep serving for `grace` seconds (longer
-    /// while a request is in flight, until iOS ends the background task).
+    /// while a request is in flight, as far as iOS allows).
     func enterBackground() {
         guard node != nil || state == .starting else { return }
         if backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "phonetpm requests") {
+                // Only if the timer came too late. iOS kills an app that holds
+                // on to the task, but this much lets the hosts hear of it.
                 self.stopNow()
-                // Out of time: iOS kills an app that holds on to the task.
-                self.endBackgroundTask()
+                let task = self.backgroundTask
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    if self.backgroundTask == task { self.endBackgroundTask() }
+                }
             }
         }
+        backgroundSince = monotonicSeconds()
+        // No background time at all: close while there still is a moment.
+        guard backgroundTask != .invalid else { return stopNow() }
         scheduleStop(after: Self.grace)
     }
 
@@ -200,7 +240,7 @@ final class NodeController: ObservableObject {
         stopTimer?.invalidate()
         stopTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             guard let self else { return }
-            if self.app.activity.busy {
+            if self.app.activity.busy, UIApplication.shared.backgroundTimeRemaining > Self.closing {
                 self.scheduleStop(after: 2)
             } else {
                 self.stopNow()
@@ -218,17 +258,16 @@ final class NodeController: ObservableObject {
         stopTimer?.invalidate()
         stopTimer = nil
         wantRunning = false
-        // No answer could reach a host once the endpoint is gone. These are
-        // recorded as failed, not as the user's refusal.
-        app.broker.abandonAll()
         guard let n = node else {
             endBackgroundTask()
             return
         }
         node = nil
         state = .stopped
-        // iOS may suspend the app as soon as the background task ends, so end
-        // it only once the endpoint is closed and the hosts were told.
+        // `stop` closes the connections and ends the requests on screen without
+        // an answer, so a host that is still waiting asks again later. iOS may
+        // suspend the app as soon as the background task ends, and the hosts
+        // would then hear nothing, so that comes last.
         let task = backgroundTask
         DispatchQueue.global(qos: .userInitiated).async {
             n.stop()

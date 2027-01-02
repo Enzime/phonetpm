@@ -7,6 +7,7 @@ on:
     paths: &paths
       - ".github/workflows/host.yml"
       - "crates/host/**"
+      - "crates/mobile/**"
       - "crates/proto/**"
       - "crates/*/Cargo.toml"
       - "Cargo.lock"
@@ -42,5 +43,6 @@ jobs:
           primary-key: nix-host-${{ matrix.runner }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock', '**/Cargo.toml') }}
           save: ${{ github.ref == 'refs/heads/main' }}
 
-      # The package's check phase runs the host tests.
+      # The package's check phase runs the host tests, on Linux also those of the
+      # phone library.
       - run: nix build -L

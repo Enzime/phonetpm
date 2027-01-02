@@ -13,7 +13,8 @@ struct KeyMeta: Codable, Identifiable, Equatable {
     }
 
     let id: String
-    let label: String
+    /// Only for people. Everything else about a key never changes.
+    fileprivate(set) var label: String
     let kind: Kind
     let createdAt: Date
     /// SPKI DER of the P-256 public key.
@@ -39,11 +40,15 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
         case noSecureEnclave
         case accessControl(String)
         case badPeerKey
+        case noLabel
+        case labelTaken
         var description: String {
             switch self {
             case .noSecureEnclave: return "this device has no Secure Enclave"
             case let .accessControl(e): return "access control: \(e)"
             case .badPeerKey: return "peer key is not an uncompressed P-256 point on the curve"
+            case .noLabel: return "a key needs a name"
+            case .labelTaken: return "another key of this type has that name"
             }
         }
     }
@@ -85,8 +90,38 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// The label as it would be stored. Throws if it is empty or belongs to
+    /// another key of `kind` than `id`. Caller holds `lock`.
+    private func checkedLabel(_ raw: String, _ kind: KeyMeta.Kind, except id: String? = nil) throws -> String {
+        let label = sanitizeText(raw, maxChars: maxNameChars)
+        guard !label.isEmpty else { throw Failure.noLabel }
+        guard !keys.contains(where: {
+            $0.kind == kind && $0.id != id && sanitizeText($0.label, maxChars: maxNameChars) == label
+        }) else { throw Failure.labelTaken }
+        return label
+    }
+
+    /// Why a new key cannot have this label, if so.
+    func problem(label: String, kind: KeyMeta.Kind) -> Failure? {
+        do {
+            _ = try lock.withLock { try checkedLabel(label, kind) }
+            return nil
+        } catch {
+            return error as? Failure
+        }
+    }
+
+    /// On this phone only; hosts see it when they next list the keys.
+    func rename(_ id: String, label: String) throws {
+        try update { keys in
+            guard let i = keys.firstIndex(where: { $0.id == id }) else { return }
+            keys[i].label = try checkedLabel(label, keys[i].kind, except: id)
+        }
+    }
+
     /// Blocking; Secure Enclave key generation can take a moment.
     func create(label: String, kind: KeyMeta.Kind) throws -> KeyMeta {
+        if let problem = problem(label: label, kind: kind) { throw problem }
         guard SecureEnclave.isAvailable else { throw Failure.noSecureEnclave }
         let access = try Self.accessControl()
         let publicKey: Data
@@ -101,11 +136,14 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
             publicKey = key.publicKey.derRepresentation
             blob = key.dataRepresentation
         }
-        let meta = KeyMeta(
+        var meta = KeyMeta(
             id: Self.newId(), label: label, kind: kind,
             createdAt: Date(), publicKey: publicKey, blob: blob
         )
-        try update { $0.append(meta) }
+        try update { keys in
+            meta.label = try checkedLabel(label, kind)
+            keys.append(meta)
+        }
         return meta
     }
 
@@ -114,11 +152,12 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
         try update { $0.removeAll { $0.id == id } }
     }
 
-    private func update(_ change: (inout [KeyMeta]) -> Void) throws {
+    /// Nothing changes, here or in the Keychain, if `change` or writing fails.
+    private func update(_ change: (inout [KeyMeta]) throws -> Void) throws {
         let snapshot: [KeyMeta] = try lock.withLock {
             try loadLocked()
             var next = keys
-            change(&next)
+            try change(&next)
             try Keychain.write(Self.account, JSONEncoder().encode(next))
             keys = next
             return next
@@ -147,7 +186,8 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
     static func context() -> LAContext {
         let ctx = LAContext()
         ctx.touchIDAuthenticationAllowableReuseDuration = 0
-        ctx.localizedCancelTitle = "Deny"
+        // Only the approval screen's own button denies.
+        ctx.localizedCancelTitle = "Cancel"
         return ctx
     }
 
@@ -230,6 +270,26 @@ final class KeyStore: ObservableObject, @unchecked Sendable {
     static func fingerprint(_ spki: Data) -> String {
         let digest = Data(SHA256.hash(data: spki)).base64EncodedString()
         return "SHA256:" + digest.trimmingCharacters(in: CharacterSet(charactersIn: "="))
+    }
+
+    /// The public key as `phonetpm keys` prints it: an `authorized_keys` line, or
+    /// an age recipient.
+    static func publicKeyText(_ meta: KeyMeta) -> String {
+        let point = Data(meta.publicKey.suffix(65))
+        switch meta.kind {
+        case .ssh:
+            let type = "ecdsa-sha2-nistp256"
+            var blob = Data()
+            for part in [Data(type.utf8), Data("nistp256".utf8), point] {
+                withUnsafeBytes(of: UInt32(part.count).bigEndian) { blob.append(contentsOf: $0) }
+                blob.append(part)
+            }
+            return "\(type) \(blob.base64EncodedString()) \(sanitizeText(meta.label, maxChars: maxNameChars))"
+        case .age:
+            // Compressed: 0x02 or 0x03 for the parity of Y, then X.
+            let compressed = Data([2 + point[point.endIndex - 1] % 2]) + point.dropFirst().prefix(32)
+            return bech32("age1phone", compressed)
+        }
     }
 
     private static func newId() -> String {
